@@ -1,5 +1,5 @@
-// Netlify Serverless Function: AuraMusic Online Search & Audio Stream (Turbo Mode)
-// Dùng Promise.any() để hỏi song song nhiều máy chủ, máy chủ nào phản hồi nhanh nhất trả về ngay!
+// Netlify Serverless Function: AuraMusic Online Search & Audio Stream (Turbo + NhacCuaTui)
+// Tối ưu tốc độ: chạy song song Promise.any() + hỗ trợ NhacCuaTui.com, YouTube (Piped/Invidious) & Audius
 
 const PIPED_INSTANCES = [
   'https://pipedapi.kavin.rocks',
@@ -18,6 +18,9 @@ const INVIDIOUS_INSTANCES = [
 
 const AUDIUS_DISCOVERY = 'https://discoveryprovider.audius.co';
 
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'Content-Type',
@@ -25,7 +28,19 @@ const CORS_HEADERS = {
   'Content-Type': 'application/json; charset=utf-8'
 };
 
-async function fetchJsonWithTimeout(url, timeoutMs = 3500, parentSignal = null) {
+function decodeHtmlEntities(str) {
+  return String(str || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(Number(dec)))
+    .trim();
+}
+
+async function fetchWithTimeout(url, timeoutMs = 3500, parentSignal = null, extraHeaders = {}) {
   const controller = new AbortController();
   const onParentAbort = () => controller.abort();
   if (parentSignal) {
@@ -37,16 +52,32 @@ async function fetchJsonWithTimeout(url, timeoutMs = 3500, parentSignal = null) 
     const res = await fetch(url, {
       signal: controller.signal,
       headers: {
-        'User-Agent': 'AuraMusic/1.0 (+https://netlify.app)',
-        'Accept': 'application/json'
+        'User-Agent': BROWSER_UA,
+        ...extraHeaders
       }
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
+    return res;
   } finally {
     clearTimeout(timer);
     if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
   }
+}
+
+async function fetchJsonWithTimeout(url, timeoutMs = 3500, parentSignal = null) {
+  const res = await fetchWithTimeout(url, timeoutMs, parentSignal, {
+    Accept: 'application/json'
+  });
+  return await res.json();
+}
+
+async function fetchTextWithTimeout(url, timeoutMs = 4000, parentSignal = null, extraHeaders = {}) {
+  const res = await fetchWithTimeout(url, timeoutMs, parentSignal, {
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.8',
+    ...extraHeaders
+  });
+  return await res.text();
 }
 
 function extractVideoId(urlOrId) {
@@ -71,10 +102,96 @@ async function raceTasks(tasksFnList) {
   }
 }
 
+// =========================================================================
+// 1. NHACCUATUI.COM (TÌM KIẾM & LẤY LINK MP3 TRỰC TIẾP)
+// =========================================================================
+async function searchNhacCuaTui(query, signal = null) {
+  const searchUrl = `https://www.nhaccuatui.com/tim-kiem/bai-hat?q=${encodeURIComponent(query)}&b=keyword&l=tat-ca&s=default`;
+  const html = await fetchTextWithTimeout(searchUrl, 4500, signal, {
+    Referer: 'https://www.nhaccuatui.com/'
+  });
+
+  const items = [];
+  const seen = new Set();
+
+  // Trích xuất từng khối bài hát trong danh sách kết quả tìm kiếm của NhacCuaTui
+  const songLinkRegex = /<a[^>]+href="(https:\/\/www\.nhaccuatui\.com\/bai-hat\/([^"]+)\.html)"[^>]*title="([^"]+)"[^>]*>/gi;
+  let match;
+  while ((match = songLinkRegex.exec(html)) !== null && items.length < 20) {
+    const fullUrl = match[1];
+    const slug = match[2];
+    const rawTitle = decodeHtmlEntities(match[3]);
+    if (!slug || seen.has(slug)) continue;
+    seen.add(slug);
+
+    // Tách tên bài hát và ca sĩ (NCT thường để dạng "Tên bài hát - Ca sĩ")
+    let title = rawTitle;
+    let artist = 'NhacCuaTui';
+    if (rawTitle.includes(' - ')) {
+      const parts = rawTitle.split(' - ');
+      title = parts[0].trim();
+      artist = parts.slice(1).join(' - ').trim() || artist;
+    }
+
+    items.push({
+      id: slug,
+      title,
+      artist,
+      duration: 0,
+      thumbnail: '',
+      provider: 'nct',
+      pageUrl: fullUrl
+    });
+  }
+
+  if (!items.length) throw new Error('NCT empty');
+  return { provider: 'nct', items };
+}
+
+async function getNhacCuaTuiStream(slugOrId, signal = null) {
+  const pageUrl = slugOrId.startsWith('http')
+    ? slugOrId
+    : `https://www.nhaccuatui.com/bai-hat/${slugOrId}.html`;
+
+  const html = await fetchTextWithTimeout(pageUrl, 4500, signal, {
+    Referer: 'https://www.nhaccuatui.com/'
+  });
+
+  const xmlMatch = html.match(/player\.peConfig\.xmlURL\s*=\s*["']([^"']+)["']/i);
+  if (!xmlMatch || !xmlMatch[1]) {
+    throw new Error('Không tìm thấy cấu hình nhạc trên NhacCuaTui');
+  }
+
+  const xmlUrl = xmlMatch[1].replace(/\\u0026/g, '&');
+  const xmlText = await fetchTextWithTimeout(xmlUrl, 4500, signal, {
+    Referer: pageUrl
+  });
+
+  const locMatch =
+    xmlText.match(/<location><!\[CDATA\[([^\]]+)\]\]><\/location>/i) ||
+    xmlText.match(/<location>([^<]+)<\/location>/i);
+  const mp3Url = locMatch && locMatch[1] ? locMatch[1].trim() : '';
+
+  if (!mp3Url || !mp3Url.startsWith('http')) {
+    throw new Error('Bài hát này trên NhacCuaTui yêu cầu VIP hoặc bị giới hạn bản quyền.');
+  }
+
+  const thumbMatch = xmlText.match(/<avatar><!\[CDATA\[([^\]]+)\]\]><\/avatar>/i);
+  return {
+    url: mp3Url,
+    mimeType: 'audio/mpeg',
+    thumbnail: thumbMatch ? thumbMatch[1].trim() : '',
+    provider: 'nct'
+  };
+}
+
+// =========================================================================
+// 2. YOUTUBE (PIPED & INVIDIOUS) + AUDIUS
+// =========================================================================
 function makePipedSearchTasks(query) {
   return PIPED_INSTANCES.map((base) => async (signal) => {
     const url = `${base}/search?q=${encodeURIComponent(query)}&filter=music_songs`;
-    const data = await fetchJsonWithTimeout(url, 3500, signal);
+    const data = await fetchJsonWithTimeout(url, 3200, signal);
     const items = (data && Array.isArray(data.items) ? data.items : [])
       .filter((it) => it && it.url && it.duration > 30)
       .slice(0, 20)
@@ -95,7 +212,7 @@ function makePipedSearchTasks(query) {
 function makeInvidiousSearchTasks(query) {
   return INVIDIOUS_INSTANCES.map((base) => async (signal) => {
     const url = `${base}/api/v1/search?q=${encodeURIComponent(query)}&type=video`;
-    const data = await fetchJsonWithTimeout(url, 3500, signal);
+    const data = await fetchJsonWithTimeout(url, 3200, signal);
     const items = (Array.isArray(data) ? data : [])
       .filter((it) => it && it.videoId && it.lengthSeconds > 30)
       .slice(0, 20)
@@ -112,10 +229,10 @@ function makeInvidiousSearchTasks(query) {
   });
 }
 
-async function searchAudius(query) {
+async function searchAudius(query, signal = null) {
   try {
     const url = `${AUDIUS_DISCOVERY}/v1/tracks/search?query=${encodeURIComponent(query)}&app_name=AuraMusic`;
-    const data = await fetchJsonWithTimeout(url, 4000);
+    const data = await fetchJsonWithTimeout(url, 3500, signal);
     const items = (data && Array.isArray(data.data) ? data.data : [])
       .slice(0, 20)
       .map((it) => ({
@@ -134,7 +251,7 @@ async function searchAudius(query) {
 
 function makePipedStreamTasks(videoId) {
   return PIPED_INSTANCES.map((base) => async (signal) => {
-    const data = await fetchJsonWithTimeout(`${base}/streams/${encodeURIComponent(videoId)}`, 3800, signal);
+    const data = await fetchJsonWithTimeout(`${base}/streams/${encodeURIComponent(videoId)}`, 3500, signal);
     const audioStreams = (data && Array.isArray(data.audioStreams) ? data.audioStreams : []).filter((s) => s && s.url);
     if (!audioStreams.length) throw new Error('No audio');
     const mp4Streams = audioStreams
@@ -156,7 +273,7 @@ function makePipedStreamTasks(videoId) {
 
 function makeInvidiousStreamTasks(videoId) {
   return INVIDIOUS_INSTANCES.map((base) => async (signal) => {
-    const data = await fetchJsonWithTimeout(`${base}/api/v1/videos/${encodeURIComponent(videoId)}`, 3800, signal);
+    const data = await fetchJsonWithTimeout(`${base}/api/v1/videos/${encodeURIComponent(videoId)}`, 3500, signal);
     const formats = (data && Array.isArray(data.adaptiveFormats) ? data.adaptiveFormats : [])
       .filter((f) => f && f.url && String(f.type || '').startsWith('audio/'));
     if (!formats.length) throw new Error('No audio');
@@ -194,7 +311,13 @@ exports.handler = async (event) => {
       }
 
       let result = null;
-      if (source === 'audius') {
+      if (source === 'nct') {
+        try {
+          result = await searchNhacCuaTui(q);
+        } catch {
+          result = null;
+        }
+      } else if (source === 'audius') {
         result = await searchAudius(q);
       } else if (source === 'youtube') {
         result = await raceTasks([
@@ -202,7 +325,9 @@ exports.handler = async (event) => {
           ...makeInvidiousSearchTasks(q)
         ]);
       } else {
+        // Chế độ Tự động Siêu tốc: đua song song NhacCuaTui + Piped + Invidious
         result = await raceTasks([
+          (signal) => searchNhacCuaTui(q, signal),
           ...makePipedSearchTasks(q),
           ...makeInvidiousSearchTasks(q)
         ]);
@@ -214,13 +339,17 @@ exports.handler = async (event) => {
           statusCode: 502,
           headers: CORS_HEADERS,
           body: JSON.stringify({
-            error: 'Các máy chủ tìm nhạc tạm thời bận. Hãy thử lại sau vài giây hoặc chuyển nguồn sang Audius.',
+            error: 'Không tìm thấy kết quả hoặc máy chủ đang bận. Hãy thử đổi nguồn (NhacCuaTui / Audius / YouTube).',
             items: []
           })
         };
       }
 
-      return { statusCode: 200, headers: CORS_HEADERS, body: JSON.stringify(result) };
+      return {
+        statusCode: 200,
+        headers: { ...CORS_HEADERS, 'Cache-Control': 'public, max-age=120' },
+        body: JSON.stringify(result)
+      };
     }
 
     if (action === 'stream') {
@@ -230,10 +359,27 @@ exports.handler = async (event) => {
         return { statusCode: 400, headers: CORS_HEADERS, body: JSON.stringify({ error: 'Thiếu mã bài hát (id).' }) };
       }
 
+      if (provider === 'nct') {
+        try {
+          const nctStream = await getNhacCuaTuiStream(id);
+          return {
+            statusCode: 200,
+            headers: { ...CORS_HEADERS, 'Cache-Control': 'public, max-age=300' },
+            body: JSON.stringify(nctStream)
+          };
+        } catch (err) {
+          return {
+            statusCode: 502,
+            headers: CORS_HEADERS,
+            body: JSON.stringify({ error: err.message || 'Không lấy được link MP3 từ NhacCuaTui.' })
+          };
+        }
+      }
+
       if (provider === 'audius') {
         return {
           statusCode: 200,
-          headers: CORS_HEADERS,
+          headers: { ...CORS_HEADERS, 'Cache-Control': 'public, max-age=300' },
           body: JSON.stringify({
             url: `${AUDIUS_DISCOVERY}/v1/tracks/${encodeURIComponent(id)}/stream?app_name=AuraMusic`,
             mimeType: 'audio/mpeg',
@@ -251,11 +397,15 @@ exports.handler = async (event) => {
         return {
           statusCode: 502,
           headers: CORS_HEADERS,
-          body: JSON.stringify({ error: 'Không lấy được luồng âm thanh lúc này. Hãy thử bài khác hoặc bấm phát lại.' })
+          body: JSON.stringify({ error: 'Không lấy được luồng âm thanh lúc này. Hãy thử chuyển sang nguồn NhacCuaTui hoặc Audius.' })
         };
       }
 
-      return { statusCode: 200, headers: CORS_HEADERS, body: JSON.stringify(streamData) };
+      return {
+        statusCode: 200,
+        headers: { ...CORS_HEADERS, 'Cache-Control': 'public, max-age=300' },
+        body: JSON.stringify(streamData)
+      };
     }
 
     return { statusCode: 400, headers: CORS_HEADERS, body: JSON.stringify({ error: 'Action không hợp lệ.' }) };
