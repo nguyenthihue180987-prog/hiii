@@ -713,7 +713,8 @@
       onlineResults: [],
       onlineLoading: false,
       onlineError: '',
-      onlineStreamCache: {}
+      onlineStreamCache: {},
+      loadedTrackId: null
     };
 
     // =========================================================================
@@ -901,7 +902,7 @@
     }
 
     async function prefetchTrackAsset(track, signal, loadIntoRam = false) {
-      if (!track || track.isBuiltIn || track.blobUrl || !isHttpProtocol()) return;
+      if (!track || track.isBuiltIn || track.isOnline || track.blobUrl || !isHttpProtocol()) return;
       if (loadIntoRam && memoryBlobCache.has(track.id)) return;
 
       const fullUrl = getTrackNetworkUrl(track);
@@ -1348,6 +1349,9 @@
 
       stopSynthPlayback();
       audioEl.pause();
+      audioEl.removeAttribute('src');
+      audioEl.load();
+      state.loadedTrackId = null;
       state.currentTrackId = track.id;
       state.synthElapsed = 0;
 
@@ -1390,6 +1394,9 @@
             if (mySeq !== state.loadSeq) return;
             state.isLoading = false;
             state.isPlaying = false;
+            state.loadedTrackId = null;
+            audioEl.removeAttribute('src');
+            audioEl.load();
             updatePlayButtonsUI();
             showToast(err.message || 'Không phát được bài Online này. Hãy thử bài khác!', 'error');
             return;
@@ -1404,7 +1411,7 @@
 
       // Khi màn hình đang BẬT (không chạy nền), mới đọc Cache API bất đồng bộ.
       // Khi đang CHẠY NỀN (document.hidden), bỏ qua await để gọi audioEl.play() đồng bộ ngay lập tức (tránh bị iOS chặn).
-      if (!sourceUrl && !document.hidden && canUseCacheAPI() && networkUrl && cachedUrlSet.has(networkUrl)) {
+      if (!sourceUrl && !track.isOnline && !document.hidden && canUseCacheAPI() && networkUrl && cachedUrlSet.has(networkUrl)) {
         state.isLoading = autoPlay;
         updateHeroAndMiniUI(track);
         updatePlayButtonsUI();
@@ -1437,6 +1444,7 @@
 
       const isInstantLocal = sourceUrl.startsWith('blob:');
       state.isLoading = autoPlay && !isInstantLocal;
+      state.loadedTrackId = track.id;
       audioEl.src = sourceUrl;
       audioEl.volume = state.isMuted ? 0 : state.volume;
 
@@ -1495,7 +1503,7 @@
         return;
       }
 
-      if (!audioEl.src) {
+      if (!audioEl.getAttribute('src') || state.loadedTrackId !== track.id) {
         loadTrack(track.id, true);
         return;
       }
@@ -1562,8 +1570,9 @@
     }
 
     audioEl.addEventListener('error', () => {
+      if (!audioEl.getAttribute('src')) return;
       const track = getTrackById(state.currentTrackId);
-      if (!track || track.isBuiltIn) return;
+      if (!track || track.isBuiltIn || state.loadedTrackId !== track.id) return;
 
       if (track.folderFile && !track._triedNfd) {
         track._triedNfd = true;
