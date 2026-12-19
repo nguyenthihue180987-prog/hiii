@@ -605,6 +605,16 @@
   <!-- Application Script -->
   <script>
     // =========================================================================
+    // 0. CẤU HÌNH TỰ ĐỘNG QUÉT NHẠC TỪ GITHUB (CHỈ CẦN SỬA USERNAME CỦA BẠN)
+    // =========================================================================
+    const GITHUB_AUTO_SYNC = {
+      enabled: true,
+      username: 'nguyenthihue180987-prog', // <-- Tài khoản GitHub đã được cấu hình sẵn
+      repo: 'hiii',                     // <-- Tên repository trên GitHub
+      folder: ''                        // Để trống '' nếu file MP3 nằm ngang hàng index.html
+    };
+
+    // =========================================================================
     // 1. CẤU HÌNH ĐƯỜNG DẪN FILE NHẠC TRONG THƯ MỤC (TỰ ĐỘNG NẠP KHI MỞ WEB)
     // =========================================================================
     const FOLDER_MUSIC_FILES = {
@@ -2661,7 +2671,70 @@
       resizeCanvas();
       startVisualizerLoop();
 
-      loadTrack(initialBtl[0]?.id || 'btl-9', false);
+      // Tự động quét thêm các file nhạc mới tải lên GitHub
+      async function syncMusicFromGitHub() {
+        if (!GITHUB_AUTO_SYNC.enabled || !GITHUB_AUTO_SYNC.username || GITHUB_AUTO_SYNC.username === 'TEN_TAI_KHOAN_GITHUB') {
+          return;
+        }
+        try {
+          const folderPath = GITHUB_AUTO_SYNC.folder ? `/${GITHUB_AUTO_SYNC.folder.replace(/^\/+|\/+$/g, '')}` : '';
+          const apiUrl = `https://api.github.com/repos/${GITHUB_AUTO_SYNC.username}/${GITHUB_AUTO_SYNC.repo}/contents${folderPath}`;
+          const res = await fetch(apiUrl);
+          if (!res.ok) return;
+          const files = await res.json();
+          if (!Array.isArray(files)) return;
+
+          const audioFiles = files.filter(
+            (f) => f.type === 'file' && /\.(mp3|m4a|wav|ogg|flac)$/i.test(f.name)
+          );
+
+          const existingNames = new Set(
+            state.tracks.map((t) => (t.folderFile || '').split('/').pop().toLowerCase())
+          );
+
+          let added = 0;
+          for (const file of audioFiles) {
+            if (existingNames.has(file.name.toLowerCase())) continue;
+
+            const rawName = file.name.replace(/\.[^/.]+$/, '');
+            let title = rawName;
+            let artist = 'Mới tải từ GitHub';
+            if (rawName.includes(' - ')) {
+              const parts = rawName.split(' - ');
+              title = parts[0].trim();
+              artist = parts.slice(1).join(' - ').trim() || artist;
+            }
+
+            const relPath = GITHUB_AUTO_SYNC.folder
+              ? `./${GITHUB_AUTO_SYNC.folder.replace(/^\/+|\/+$/g, '')}/${file.name}`
+              : `./${file.name}`;
+
+            state.tracks.unshift({
+              id: `gh-${file.sha.slice(0, 8)}`,
+              title,
+              artist,
+              genre: 'GitHub Auto',
+              duration: 0,
+              isBtl: true,
+              folderFile: relPath,
+              coverBg: 'from-cyan-500/40 via-indigo-500/20 to-slate-900',
+              coverAccent: '#22d3ee'
+            });
+            added++;
+          }
+
+          if (added > 0) {
+            renderTrackList();
+            showToast(`Đã tự động thêm ${added} bài hát mới từ GitHub!`, 'success');
+          }
+        } catch (err) {
+          console.warn('Không quét được GitHub:', err);
+        }
+      }
+
+      await syncMusicFromGitHub();
+
+      loadTrack(state.tracks[0]?.id || 'btl-9', false);
       scheduleSmartPrefetch(800);
     }
 
