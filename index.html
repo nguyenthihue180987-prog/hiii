@@ -36,8 +36,28 @@
       },
     };
   </script>
+  <style>
+    html, body {
+      overflow-x: clip;
+      -webkit-overflow-scrolling: touch;
+    }
+    .safe-header {
+      padding-top: calc(0.875rem + env(safe-area-inset-top, 0px));
+    }
+    .safe-sidebar-top {
+      padding-top: calc(1.25rem + env(safe-area-inset-top, 0px));
+    }
+    .safe-footer {
+      padding-bottom: calc(1.25rem + env(safe-area-inset-bottom, 0px));
+    }
+    @media (min-width: 640px) {
+      .safe-footer {
+        padding-bottom: 0.625rem;
+      }
+    }
+  </style>
 </head>
-<body class="bg-obsidian text-gray-100 font-sans antialiased selection:bg-cyan-500/30 selection:text-cyan-200 overflow-x-hidden">
+<body class="bg-obsidian text-gray-100 font-sans antialiased selection:bg-cyan-500/30 selection:text-cyan-200">
 
   <!-- Hidden File Inputs -->
   <input id="fileUploadInput" type="file" accept="audio/*,.mp3,.wav,.ogg,.m4a,.flac" multiple class="hidden" />
@@ -68,12 +88,12 @@
   <div id="sidebarBackdrop" class="fixed inset-0 z-[35] hidden bg-black/60 backdrop-blur-sm lg:hidden"></div>
 
   <!-- Main App Layout -->
-  <div class="flex min-h-screen w-full pb-44 sm:pb-28 lg:pb-24">
+  <div class="flex min-h-screen w-full pb-52 sm:pb-28 lg:pb-24">
 
     <!-- Sidebar -->
     <aside id="sidebar" class="fixed inset-y-0 left-0 z-40 flex w-72 shrink-0 -translate-x-full flex-col border-r border-white/5 bg-surface/95 backdrop-blur-xl transition-transform duration-300 lg:sticky lg:top-0 lg:h-screen lg:translate-x-0">
       <!-- Brand Logo -->
-      <div class="flex items-center justify-between px-5 py-5 border-b border-white/5">
+      <div class="safe-sidebar-top flex items-center justify-between px-5 pb-5 border-b border-white/5">
         <div class="flex items-center gap-3">
           <div class="flex h-10 w-10 items-center justify-center rounded-2xl bg-gradient-to-br from-cyan-400 to-indigo-600 shadow-lg shadow-cyan-500/20">
             <svg class="h-5 w-5 text-white" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
@@ -187,7 +207,7 @@
     <!-- Main Content Area -->
     <main class="flex-1 min-w-0 flex flex-col">
       <!-- Top Header -->
-      <header class="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-3 border-b border-white/5 bg-obsidian/85 px-4 py-3.5 backdrop-blur-xl sm:px-6">
+      <header class="safe-header sticky top-0 z-30 flex flex-wrap items-center justify-between gap-3 border-b border-white/5 bg-obsidian/90 px-4 pb-3.5 backdrop-blur-xl sm:px-6">
         <div class="flex items-center gap-3 flex-1 min-w-[200px]">
           <button id="openSidebarBtn" class="rounded-xl bg-white/5 p-2.5 text-gray-300 hover:bg-white/10 hover:text-white lg:hidden" aria-label="Mở menu">
             <svg class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
@@ -404,13 +424,25 @@
 
         <!-- Volume Control (Desktop/Tablet) -->
         <div class="hidden sm:flex items-center gap-2 flex-1 justify-end">
-          <button id="muteBtn" class="rounded-xl p-2 text-gray-400 hover:bg-white/5 hover:text-white transition" title="Tắt tiếng">
+          <button id="muteBtn" class="rounded-xl p-2 text-gray-400 hover:bg-white/5 hover:text-white transition" title="Tắt / Bật tiếng">
             <svg id="volIcon" class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" d="M11 5L6 9H2v6h4l5 4V5zm4.54 3.46a5 5 0 010 7.07m2.83-9.9a9 9 0 010 12.73" />
             </svg>
           </button>
           <input id="volumeSlider" type="range" min="0" max="1" step="0.01" value="0.85" class="h-1.5 w-24 cursor-pointer appearance-none rounded-full bg-white/15 accent-cyan-400" />
+          <span id="desktopVolPct" class="w-8 text-right text-[11px] font-medium tabular-nums text-gray-400">85%</span>
         </div>
+      </div>
+
+      <!-- Volume Control Row (Mobile) -->
+      <div class="flex sm:hidden items-center gap-2.5 pt-0.5">
+        <button id="mobileMuteBtn" class="rounded-lg p-1.5 text-gray-400 hover:bg-white/5 hover:text-white transition" title="Tắt / Bật tiếng" aria-label="Tắt hoặc bật tiếng">
+          <svg id="mobileVolIcon" class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M11 5L6 9H2v6h4l5 4V5zm4.54 3.46a5 5 0 010 7.07m2.83-9.9a9 9 0 010 12.73" />
+          </svg>
+        </button>
+        <input id="mobileVolumeSlider" type="range" min="0" max="1" step="0.01" value="0.85" class="h-1.5 flex-1 cursor-pointer appearance-none rounded-full bg-white/15 accent-cyan-400" aria-label="Âm lượng" />
+        <span id="mobileVolPct" class="w-9 text-right text-[11px] font-medium tabular-nums text-gray-400">85%</span>
       </div>
     </div>
   </footer>
@@ -2350,24 +2382,53 @@
         if (isFinite(dur)) seekToSeconds(pct * dur);
       });
 
-      // Volume
+      // Volume (Đồng bộ Desktop & Mobile)
       const volSlider = document.getElementById('volumeSlider');
-      volSlider.value = state.volume;
-      volSlider.addEventListener('input', (e) => {
-        state.volume = parseFloat(e.target.value);
-        state.isMuted = state.volume === 0;
-        audioEl.volume = state.volume;
-        if (masterGain) masterGain.gain.value = state.volume;
-        saveAppPrefs();
-      });
+      const mobileVolSlider = document.getElementById('mobileVolumeSlider');
+      const desktopVolPct = document.getElementById('desktopVolPct');
+      const mobileVolPct = document.getElementById('mobileVolPct');
+      const muteBtn = document.getElementById('muteBtn');
+      const mobileMuteBtn = document.getElementById('mobileMuteBtn');
 
-      document.getElementById('muteBtn').addEventListener('click', () => {
+      function applyVolumeUI(vol, muted) {
+        const effectiveVol = muted ? 0 : Math.min(1, Math.max(0, vol));
+        audioEl.muted = muted || effectiveVol === 0;
+        audioEl.volume = effectiveVol;
+        if (masterGain) masterGain.gain.value = effectiveVol;
+        if (volSlider) volSlider.value = effectiveVol;
+        if (mobileVolSlider) mobileVolSlider.value = effectiveVol;
+        const pctText = `${Math.round(effectiveVol * 100)}%`;
+        if (desktopVolPct) desktopVolPct.textContent = pctText;
+        if (mobileVolPct) mobileVolPct.textContent = pctText;
+        [muteBtn, mobileMuteBtn].forEach((b) => {
+          if (!b) return;
+          b.classList.toggle('text-rose-400', effectiveVol === 0);
+          b.classList.toggle('text-gray-400', effectiveVol > 0);
+        });
+      }
+
+      applyVolumeUI(state.volume, state.isMuted);
+
+      const onVolumeInput = (e) => {
+        const val = parseFloat(e.target.value);
+        state.volume = val;
+        state.isMuted = val === 0;
+        applyVolumeUI(state.volume, state.isMuted);
+        saveAppPrefs();
+      };
+
+      if (volSlider) volSlider.addEventListener('input', onVolumeInput);
+      if (mobileVolSlider) mobileVolSlider.addEventListener('input', onVolumeInput);
+
+      const onToggleMute = () => {
         state.isMuted = !state.isMuted;
-        const vol = state.isMuted ? 0 : state.volume || 0.8;
-        audioEl.volume = vol;
-        if (masterGain) masterGain.gain.value = vol;
-        volSlider.value = vol;
-      });
+        if (!state.isMuted && state.volume === 0) state.volume = 0.8;
+        applyVolumeUI(state.volume, state.isMuted);
+        saveAppPrefs();
+      };
+
+      if (muteBtn) muteBtn.addEventListener('click', onToggleMute);
+      if (mobileMuteBtn) mobileMuteBtn.addEventListener('click', onToggleMute);
 
       // Uploads
       document.getElementById('sidebarUploadBtn').addEventListener('click', () => document.getElementById('fileUploadInput').click());
@@ -2547,13 +2608,15 @@
         } else if (e.code === 'ArrowUp') {
           e.preventDefault();
           state.volume = Math.min(1, state.volume + 0.05);
-          audioEl.volume = state.volume;
-          volSlider.value = state.volume;
+          state.isMuted = false;
+          applyVolumeUI(state.volume, false);
+          saveAppPrefs();
         } else if (e.code === 'ArrowDown') {
           e.preventDefault();
           state.volume = Math.max(0, state.volume - 0.05);
-          audioEl.volume = state.volume;
-          volSlider.value = state.volume;
+          state.isMuted = state.volume === 0;
+          applyVolumeUI(state.volume, state.isMuted);
+          saveAppPrefs();
         }
       });
 
