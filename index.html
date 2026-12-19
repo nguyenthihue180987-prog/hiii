@@ -223,6 +223,10 @@
         </div>
 
         <div class="flex items-center gap-2">
+          <button id="syncGithubBtn" class="flex items-center gap-1.5 rounded-2xl border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-xs font-semibold text-cyan-300 hover:border-cyan-400/60 hover:bg-cyan-500/20 transition" title="Quét nhạc mới từ GitHub & làm mới ứng dụng">
+            <span id="syncGithubIcon" class="inline-block">🔄</span>
+            <span class="hidden sm:inline">Cập nhật</span>
+          </button>
           <button id="openBgModeBtn" class="flex items-center gap-1.5 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-semibold text-emerald-300 hover:border-emerald-400/60 transition" title="Cài đặt phát nhạc trong nền trên điện thoại">
             <span id="bgModeDot" class="h-2 w-2 rounded-full bg-emerald-400"></span>
             <span class="hidden sm:inline">Phát nền</span>
@@ -2671,18 +2675,22 @@
       resizeCanvas();
       startVisualizerLoop();
 
-      // Tự động quét thêm các file nhạc mới tải lên GitHub
-      async function syncMusicFromGitHub() {
+      // Tự động quét thêm các file nhạc mới tải lên GitHub (bỏ qua cache)
+      async function syncMusicFromGitHub(isManual = false) {
         if (!GITHUB_AUTO_SYNC.enabled || !GITHUB_AUTO_SYNC.username || GITHUB_AUTO_SYNC.username === 'TEN_TAI_KHOAN_GITHUB') {
-          return;
+          if (isManual) showToast('Chưa cấu hình tài khoản GitHub!', 'warning');
+          return 0;
         }
         try {
           const folderPath = GITHUB_AUTO_SYNC.folder ? `/${GITHUB_AUTO_SYNC.folder.replace(/^\/+|\/+$/g, '')}` : '';
           const apiUrl = `https://api.github.com/repos/${GITHUB_AUTO_SYNC.username}/${GITHUB_AUTO_SYNC.repo}/contents${folderPath}`;
-          const res = await fetch(apiUrl);
-          if (!res.ok) return;
+          const res = await fetch(apiUrl, { cache: 'no-store' });
+          if (!res.ok) {
+            if (isManual) showToast(`Lỗi kết nối GitHub (${res.status}). Kiểm tra repo đang ở chế độ Public!`, 'error');
+            return -1;
+          }
           const files = await res.json();
-          if (!Array.isArray(files)) return;
+          if (!Array.isArray(files)) return 0;
 
           const audioFiles = files.filter(
             (f) => f.type === 'file' && /\.(mp3|m4a|wav|ogg|flac)$/i.test(f.name)
@@ -2727,12 +2735,40 @@
             renderTrackList();
             showToast(`Đã tự động thêm ${added} bài hát mới từ GitHub!`, 'success');
           }
+          return added;
         } catch (err) {
           console.warn('Không quét được GitHub:', err);
+          if (isManual) showToast('Không thể kết nối GitHub lúc này.', 'error');
+          return -1;
         }
       }
 
-      await syncMusicFromGitHub();
+      // Gắn sự kiện cho nút Cập nhật nhạc trên thanh Header
+      const syncBtn = document.getElementById('syncGithubBtn');
+      const syncIcon = document.getElementById('syncGithubIcon');
+      if (syncBtn) {
+        syncBtn.addEventListener('click', async () => {
+          if (syncBtn.disabled) return;
+          syncBtn.disabled = true;
+          if (syncIcon) syncIcon.classList.add('animate-spin');
+          showToast('Đang quét nhạc mới từ GitHub (bỏ qua cache)...', 'info');
+
+          const added = await syncMusicFromGitHub(true);
+
+          if (syncIcon) syncIcon.classList.remove('animate-spin');
+          syncBtn.disabled = false;
+
+          if (added === 0) {
+            showToast('Chưa thấy bài mới. Đang làm mới lại ứng dụng...', 'info');
+            setTimeout(() => {
+              const cleanUrl = window.location.origin + window.location.pathname;
+              window.location.replace(`${cleanUrl}?v=${Date.now()}`);
+            }, 700);
+          }
+        });
+      }
+
+      await syncMusicFromGitHub(false);
 
       loadTrack(state.tracks[0]?.id || 'btl-9', false);
       scheduleSmartPrefetch(800);
