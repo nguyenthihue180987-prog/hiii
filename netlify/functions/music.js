@@ -1,6 +1,5 @@
-// Netlify Serverless Function: AuraMusic Online Search & Audio Stream
-// Hỗ trợ tìm kiếm & phát full bài hát qua Piped / Invidious (YouTube) + dự phòng Audius
-// Không cần cài thêm thư viện npm (chạy trực tiếp bằng fetch gốc của Node 18+)
+// Netlify Serverless Function: AuraMusic Online Search & Audio Stream (Turbo Mode)
+// Dùng Promise.any() để hỏi song song nhiều máy chủ, máy chủ nào phản hồi nhanh nhất trả về ngay!
 
 const PIPED_INSTANCES = [
   'https://pipedapi.kavin.rocks',
@@ -26,8 +25,13 @@ const CORS_HEADERS = {
   'Content-Type': 'application/json; charset=utf-8'
 };
 
-async function fetchJsonWithTimeout(url, timeoutMs = 5500) {
+async function fetchJsonWithTimeout(url, timeoutMs = 3500, parentSignal = null) {
   const controller = new AbortController();
+  const onParentAbort = () => controller.abort();
+  if (parentSignal) {
+    if (parentSignal.aborted) controller.abort();
+    else parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
@@ -41,6 +45,7 @@ async function fetchJsonWithTimeout(url, timeoutMs = 5500) {
     return await res.json();
   } finally {
     clearTimeout(timer);
+    if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
   }
 }
 
@@ -52,61 +57,65 @@ function extractVideoId(urlOrId) {
   return '';
 }
 
-async function searchPiped(query) {
-  for (const base of PIPED_INSTANCES) {
-    try {
-      const url = `${base}/search?q=${encodeURIComponent(query)}&filter=music_songs`;
-      const data = await fetchJsonWithTimeout(url, 5000);
-      const items = (data && Array.isArray(data.items) ? data.items : [])
-        .filter((it) => it && it.url && it.duration > 30)
-        .slice(0, 20)
-        .map((it) => ({
-          id: extractVideoId(it.url),
-          title: it.title || 'Không rõ tên bài hát',
-          artist: it.uploaderName || 'YouTube Music',
-          duration: Number(it.duration) || 0,
-          thumbnail: it.thumbnail || '',
-          provider: 'piped'
-        }))
-        .filter((it) => it.id);
-
-      if (items.length > 0) return { provider: 'piped', instance: base, items };
-    } catch (err) {
-      // Thử instance tiếp theo
-    }
+async function raceTasks(tasksFnList) {
+  const groupController = new AbortController();
+  try {
+    const result = await Promise.any(
+      tasksFnList.map((fn) => fn(groupController.signal))
+    );
+    groupController.abort();
+    return result;
+  } catch {
+    groupController.abort();
+    return null;
   }
-  return null;
 }
 
-async function searchInvidious(query) {
-  for (const base of INVIDIOUS_INSTANCES) {
-    try {
-      const url = `${base}/api/v1/search?q=${encodeURIComponent(query)}&type=video`;
-      const data = await fetchJsonWithTimeout(url, 5000);
-      const items = (Array.isArray(data) ? data : [])
-        .filter((it) => it && it.videoId && it.lengthSeconds > 30)
-        .slice(0, 20)
-        .map((it) => ({
-          id: it.videoId,
-          title: it.title || 'Không rõ tên bài hát',
-          artist: it.author || 'YouTube',
-          duration: Number(it.lengthSeconds) || 0,
-          thumbnail: (it.videoThumbnails && it.videoThumbnails[0] && it.videoThumbnails[0].url) || '',
-          provider: 'invidious'
-        }));
+function makePipedSearchTasks(query) {
+  return PIPED_INSTANCES.map((base) => async (signal) => {
+    const url = `${base}/search?q=${encodeURIComponent(query)}&filter=music_songs`;
+    const data = await fetchJsonWithTimeout(url, 3500, signal);
+    const items = (data && Array.isArray(data.items) ? data.items : [])
+      .filter((it) => it && it.url && it.duration > 30)
+      .slice(0, 20)
+      .map((it) => ({
+        id: extractVideoId(it.url),
+        title: it.title || 'Không rõ tên bài hát',
+        artist: it.uploaderName || 'YouTube Music',
+        duration: Number(it.duration) || 0,
+        thumbnail: it.thumbnail || '',
+        provider: 'piped'
+      }))
+      .filter((it) => it.id);
+    if (!items.length) throw new Error('Empty');
+    return { provider: 'piped', instance: base, items };
+  });
+}
 
-      if (items.length > 0) return { provider: 'invidious', instance: base, items };
-    } catch (err) {
-      // Thử instance tiếp theo
-    }
-  }
-  return null;
+function makeInvidiousSearchTasks(query) {
+  return INVIDIOUS_INSTANCES.map((base) => async (signal) => {
+    const url = `${base}/api/v1/search?q=${encodeURIComponent(query)}&type=video`;
+    const data = await fetchJsonWithTimeout(url, 3500, signal);
+    const items = (Array.isArray(data) ? data : [])
+      .filter((it) => it && it.videoId && it.lengthSeconds > 30)
+      .slice(0, 20)
+      .map((it) => ({
+        id: it.videoId,
+        title: it.title || 'Không rõ tên bài hát',
+        artist: it.author || 'YouTube',
+        duration: Number(it.lengthSeconds) || 0,
+        thumbnail: (it.videoThumbnails && it.videoThumbnails[0] && it.videoThumbnails[0].url) || '',
+        provider: 'invidious'
+      }));
+    if (!items.length) throw new Error('Empty');
+    return { provider: 'invidious', instance: base, items };
+  });
 }
 
 async function searchAudius(query) {
   try {
     const url = `${AUDIUS_DISCOVERY}/v1/tracks/search?query=${encodeURIComponent(query)}&app_name=AuraMusic`;
-    const data = await fetchJsonWithTimeout(url, 6000);
+    const data = await fetchJsonWithTimeout(url, 4000);
     const items = (data && Array.isArray(data.data) ? data.data : [])
       .slice(0, 20)
       .map((it) => ({
@@ -118,68 +127,54 @@ async function searchAudius(query) {
         provider: 'audius',
         directUrl: `${AUDIUS_DISCOVERY}/v1/tracks/${encodeURIComponent(it.id)}/stream?app_name=AuraMusic`
       }));
-
     if (items.length > 0) return { provider: 'audius', items };
-  } catch (err) {}
+  } catch {}
   return null;
 }
 
-async function getStreamFromPiped(videoId) {
-  for (const base of PIPED_INSTANCES) {
-    try {
-      const data = await fetchJsonWithTimeout(`${base}/streams/${encodeURIComponent(videoId)}`, 5500);
-      const audioStreams = (data && Array.isArray(data.audioStreams) ? data.audioStreams : []).filter((s) => s && s.url);
-      if (!audioStreams.length) continue;
-
-      // Ưu tiên M4A / MP4 (tương thích 100% với iPhone Safari & Android Chrome)
-      const mp4Streams = audioStreams
-        .filter((s) => /mp4|m4a/i.test(s.mimeType || s.format || ''))
-        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-
-      const chosen = mp4Streams[0] || audioStreams.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
-      if (chosen && chosen.url) {
-        return {
-          url: chosen.url,
-          mimeType: chosen.mimeType || 'audio/mp4',
-          title: data.title || '',
-          artist: data.uploader || '',
-          duration: Number(data.duration) || 0,
-          thumbnail: data.thumbnailUrl || '',
-          provider: 'piped'
-        };
-      }
-    } catch (err) {}
-  }
-  return null;
+function makePipedStreamTasks(videoId) {
+  return PIPED_INSTANCES.map((base) => async (signal) => {
+    const data = await fetchJsonWithTimeout(`${base}/streams/${encodeURIComponent(videoId)}`, 3800, signal);
+    const audioStreams = (data && Array.isArray(data.audioStreams) ? data.audioStreams : []).filter((s) => s && s.url);
+    if (!audioStreams.length) throw new Error('No audio');
+    const mp4Streams = audioStreams
+      .filter((s) => /mp4|m4a/i.test(s.mimeType || s.format || ''))
+      .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+    const chosen = mp4Streams[0] || audioStreams.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
+    if (!chosen || !chosen.url) throw new Error('No URL');
+    return {
+      url: chosen.url,
+      mimeType: chosen.mimeType || 'audio/mp4',
+      title: data.title || '',
+      artist: data.uploader || '',
+      duration: Number(data.duration) || 0,
+      thumbnail: data.thumbnailUrl || '',
+      provider: 'piped'
+    };
+  });
 }
 
-async function getStreamFromInvidious(videoId) {
-  for (const base of INVIDIOUS_INSTANCES) {
-    try {
-      const data = await fetchJsonWithTimeout(`${base}/api/v1/videos/${encodeURIComponent(videoId)}`, 5500);
-      const formats = (data && Array.isArray(data.adaptiveFormats) ? data.adaptiveFormats : [])
-        .filter((f) => f && f.url && String(f.type || '').startsWith('audio/'));
-      if (!formats.length) continue;
-
-      const mp4Formats = formats
-        .filter((f) => /mp4|m4a/i.test(f.type || ''))
-        .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
-
-      const chosen = mp4Formats[0] || formats.sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0))[0];
-      if (chosen && chosen.url) {
-        return {
-          url: chosen.url,
-          mimeType: chosen.type || 'audio/mp4',
-          title: data.title || '',
-          artist: data.author || '',
-          duration: Number(data.lengthSeconds) || 0,
-          thumbnail: (data.videoThumbnails && data.videoThumbnails[0] && data.videoThumbnails[0].url) || '',
-          provider: 'invidious'
-        };
-      }
-    } catch (err) {}
-  }
-  return null;
+function makeInvidiousStreamTasks(videoId) {
+  return INVIDIOUS_INSTANCES.map((base) => async (signal) => {
+    const data = await fetchJsonWithTimeout(`${base}/api/v1/videos/${encodeURIComponent(videoId)}`, 3800, signal);
+    const formats = (data && Array.isArray(data.adaptiveFormats) ? data.adaptiveFormats : [])
+      .filter((f) => f && f.url && String(f.type || '').startsWith('audio/'));
+    if (!formats.length) throw new Error('No audio');
+    const mp4Formats = formats
+      .filter((f) => /mp4|m4a/i.test(f.type || ''))
+      .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
+    const chosen = mp4Formats[0] || formats.sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0))[0];
+    if (!chosen || !chosen.url) throw new Error('No URL');
+    return {
+      url: chosen.url,
+      mimeType: chosen.type || 'audio/mp4',
+      title: data.title || '',
+      artist: data.author || '',
+      duration: Number(data.lengthSeconds) || 0,
+      thumbnail: (data.videoThumbnails && data.videoThumbnails[0] && data.videoThumbnails[0].url) || '',
+      provider: 'invidious'
+    };
+  });
 }
 
 exports.handler = async (event) => {
@@ -195,21 +190,23 @@ exports.handler = async (event) => {
       const q = (params.q || '').trim();
       const source = (params.source || 'auto').toLowerCase();
       if (!q) {
-        return {
-          statusCode: 400,
-          headers: CORS_HEADERS,
-          body: JSON.stringify({ error: 'Thiếu từ khóa tìm kiếm (q).' })
-        };
+        return { statusCode: 400, headers: CORS_HEADERS, body: JSON.stringify({ error: 'Thiếu từ khóa tìm kiếm (q).' }) };
       }
 
       let result = null;
       if (source === 'audius') {
         result = await searchAudius(q);
       } else if (source === 'youtube') {
-        result = (await searchPiped(q)) || (await searchInvidious(q));
+        result = await raceTasks([
+          ...makePipedSearchTasks(q),
+          ...makeInvidiousSearchTasks(q)
+        ]);
       } else {
-        // Chế độ tự động: Ưu tiên YouTube (nhiều nhạc Việt) -> dự phòng Audius
-        result = (await searchPiped(q)) || (await searchInvidious(q)) || (await searchAudius(q));
+        result = await raceTasks([
+          ...makePipedSearchTasks(q),
+          ...makeInvidiousSearchTasks(q)
+        ]);
+        if (!result) result = await searchAudius(q);
       }
 
       if (!result) {
@@ -223,23 +220,14 @@ exports.handler = async (event) => {
         };
       }
 
-      return {
-        statusCode: 200,
-        headers: CORS_HEADERS,
-        body: JSON.stringify(result)
-      };
+      return { statusCode: 200, headers: CORS_HEADERS, body: JSON.stringify(result) };
     }
 
     if (action === 'stream') {
       const id = (params.id || '').trim();
       const provider = (params.provider || 'piped').toLowerCase();
-
       if (!id) {
-        return {
-          statusCode: 400,
-          headers: CORS_HEADERS,
-          body: JSON.stringify({ error: 'Thiếu mã bài hát (id).' })
-        };
+        return { statusCode: 400, headers: CORS_HEADERS, body: JSON.stringify({ error: 'Thiếu mã bài hát (id).' }) };
       }
 
       if (provider === 'audius') {
@@ -254,38 +242,24 @@ exports.handler = async (event) => {
         };
       }
 
-      const streamData =
-        provider === 'invidious'
-          ? (await getStreamFromInvidious(id)) || (await getStreamFromPiped(id))
-          : (await getStreamFromPiped(id)) || (await getStreamFromInvidious(id));
+      const streamData = await raceTasks([
+        ...makePipedStreamTasks(id),
+        ...makeInvidiousStreamTasks(id)
+      ]);
 
       if (!streamData) {
         return {
           statusCode: 502,
           headers: CORS_HEADERS,
-          body: JSON.stringify({
-            error: 'Không lấy được luồng âm thanh lúc này. Hãy thử bài khác hoặc bấm phát lại.'
-          })
+          body: JSON.stringify({ error: 'Không lấy được luồng âm thanh lúc này. Hãy thử bài khác hoặc bấm phát lại.' })
         };
       }
 
-      return {
-        statusCode: 200,
-        headers: CORS_HEADERS,
-        body: JSON.stringify(streamData)
-      };
+      return { statusCode: 200, headers: CORS_HEADERS, body: JSON.stringify(streamData) };
     }
 
-    return {
-      statusCode: 400,
-      headers: CORS_HEADERS,
-      body: JSON.stringify({ error: 'Action không hợp lệ.' })
-    };
+    return { statusCode: 400, headers: CORS_HEADERS, body: JSON.stringify({ error: 'Action không hợp lệ.' }) };
   } catch (err) {
-    return {
-      statusCode: 500,
-      headers: CORS_HEADERS,
-      body: JSON.stringify({ error: err.message || 'Lỗi máy chủ.' })
-    };
+    return { statusCode: 500, headers: CORS_HEADERS, body: JSON.stringify({ error: err.message || 'Lỗi máy chủ.' }) };
   }
 };
